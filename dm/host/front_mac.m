@@ -5,6 +5,8 @@
 // Cheats (hle_cheats.c): the Cheats menu's rows toggle, reload (⌘R) and open the cheats folder; its first item "Show Cheats
 // Window" (⌘⇧C, or DM_CHEATS_WINDOW=1 at launch) opens a Cheats panel beside the game: sections, search, the master switch,
 // safe mode, values, details and the import of cheat files (see the code below).
+// Controller (sw2_panel_mac.h): Show Controller Window (⌘⇧O, or DM_CONTROLLER_WINDOW=1 at launch) opens the Switch 2 stick tester beside the game, and the menu lists the
+// connected Switch 2 controllers. While it is open the game gets no input from them; a quit waits for a calibration save it started (DmAppDelegate).
 // Key map (Nintendo layout): WASD left stick, arrow keys D-pad (with Shift held: the right stick, for the camera), J=A K=B U=X I=Y, Q=L E=R, Z=ZL C=ZR, F=press left stick G=press right stick, Return=+ Tab=−, [ ]=SL SR, Space=shake the controller;
 // DM_KEYMAP moves a function to another key (the right stick too), DM_PAD_MAP changes what a controller's buttons send (input_map.h).
 // Controllers: face buttons as on the iPhone, by position (right A, bottom B, top X, left Y) or on a Nintendo pad by its labels (pad_apple.h), shoulders L R, triggers ZL ZR, Menu + Options −, both sticks and their presses.
@@ -40,6 +42,7 @@
 #include "pad_switch2_apple.h"
 #include "kbd_hid_mac.h"
 #include "dm_lan_peers.h"
+#include "sw2_panel_mac.h"
 static int s2pad_player(s2_pad *d);   // the Switch 2 pads' player slots (below, beside the raw HID pads')
 static void s2pad_read(s2_pad *d);
 static void (*g_merge_sink)(const dm_haptic_state *);   // DM_PAD_MERGE: where player 1's rumble goes, the pads last used (merge_rumble_to): NULL for GameController's
@@ -848,11 +851,13 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *)) {
     if (!g_merge || g_merge_sink == sink) return;
     g_merge_sink = sink; dm_haptics_apple_set_sink(0, sink);
 }
-static int s2pad_blocked(void) { return !g_in.pad_on || hq_blocks_input(g_hq.phase) || cp_blocks_input(g_cp.phase); }   // no input to the game (pads paused, or the Home / controller prompt up): its Joy-Con states are not sent (pad_switch2_apple.m)
+// No input to the game (focus lost, the Home or controller prompt up, the Controller panel open): its Joy-Con states and sensors are not sent (pad_switch2_apple.m)
+static int s2pad_blocked(void) { return !g_in.pad_on || hq_blocks_input(g_hq.phase) || cp_blocks_input(g_cp.phase) || sw2_panel_open(); }
 static void s2pad_read(s2_pad *d) {
     if (!g_in.pad_on) return;
     hq_poll();   // Home and the prompt's A and B come from these pads too
-    if (hq_blocks_input(g_hq.phase)) return;
+    // The Controller panel has the sticks: circles drawn there never move a character. The Joy-Con gestures (split a pair, join two) still act (pad_switch2_apple.m gesture:)
+    if (hq_blocks_input(g_hq.phase) || sw2_panel_open()) return;
     int cap = s2_capture_down();
     if (cap && !g_s2_cap_held && !cp_blocks_input(g_cp.phase)) shot_take();
     g_s2_cap_held = cap;
@@ -866,6 +871,16 @@ static void s2pad_read(s2_pad *d) {
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
     if (eff) merge_rumble_to(dm_switch2_rumble);
     pad_set(p, m, s[0], s[1], s[2], s[3]);
+}
+// The Controller panel opened: what the Switch 2 pads hold goes neutral once (buttons, sticks, each Joy-Con's own state and both sensors), as focus loss releases it; while the
+// panel is open nothing more is sent, and once it closes the next report sends the pad as it is. With DM_PAD_MERGE player 1 is shared, so a GameController or HID pad on it
+// reads neutral too until its next change, as after focus loss
+static void s2pads_release(void) {
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) {
+        int p = s2pad_player(d); if (p < 0) continue;
+        dm_pad_set_player(p, 0, 0, 0, 0, 0); dm_joy_set(p, 0, 0, 0, 0); dm_joy_set(p, 1, 0, 0, 0);
+        dm_motion_clear_hid(p); dm_motion_clear_joy(p, 0); dm_motion_clear_joy(p, 1);
+    }
 }
 static int s2pad_attach(s2_pad *d) {   // 1: kept (a player, or waiting for its first button press); 0: no free player (pad_switch2_apple.h)
     if (g_press_to_join && !g_merge) { LOG("controller '%s' (Bluetooth) connected: press a button to play%s", d->name, g_press_to_join_env ? " (DM_PAD_PRESS_TO_JOIN)" : ""); cp_poll(); return 1; }
@@ -1310,11 +1325,25 @@ static _Noreturn void quit_after_unlock(void) {
     quit_reply();
     for (;;) pause();   // the main thread owns termination, including when the timeout already queued the reply
 }
-@interface DmAppDelegate : NSObject <NSApplicationDelegate> @end
-@implementation DmAppDelegate
-- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
-    (void)a;
-    if (atomic_load(&g_quit_replied) || !dm_oe_request_exit(quit_after_unlock)) return NSTerminateNow;
+// A quit while a Switch 2 controller's calibration save runs first waits for it to end, at most 30 s, since stopping between the
+// erase and the write-back would leave the controller's calibration sector blank or half written (pad_switch2_apple.h,
+// dm_switch2_saving). Every quit path above reaches applicationShouldTerminate:, so one wait serves them all; once the save
+// ends, the exit request handshake runs as for any quit. It polls every 0.1 s on the main queue (served while AppKit waits
+// for the reply; dm_switch2_saving's counter belongs to the main thread). The guest thread's own end, a lost GPU, the game's
+// exit and SIGTERM, SIGINT and SIGHUP still end the process at once, and a save then cut off leaves the sector blank or
+// partly written, each block whole or blank, with the backup file on disk (the log names it)
+static int quit_begin(void);
+static void quit_save_wait(double until) {
+    if (dm_switch2_saving() && CACurrentMediaTime() < until) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10), dispatch_get_main_queue(), ^{ quit_save_wait(until); });
+        return;
+    }
+    LOG("front end: %s", dm_switch2_saving() ? "the Switch 2 calibration save still runs after 30 s: quitting anyway" : "the Switch 2 calibration save ended: quitting");
+    if (!quit_begin()) quit_reply();
+}
+// The exit request handshake: 1 when the game holds the exit lock and the reply waits for it (or for the 15 s timeout), 0 to quit now
+static int quit_begin(void) {
+    if (atomic_load(&g_quit_replied) || !dm_oe_request_exit(quit_after_unlock)) return 0;
     if (!atomic_exchange(&g_quit_waiting, 1)) {
         if (g_sync_hold) g_sync_hold();   // release focus-pause / minimize hold so the guest can handle message 4
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * (int64_t)NSEC_PER_SEC),
@@ -1324,8 +1353,24 @@ static _Noreturn void quit_after_unlock(void) {
             quit_reply();
         });
     }
-    return NSTerminateLater;
+    return 1;
 }
+static int g_quit_save_waiting;   // a quit is waiting for a calibration save (main thread)
+@interface DmAppDelegate : NSObject <NSApplicationDelegate> @end
+@implementation DmAppDelegate
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
+    (void)a;
+    if (atomic_load(&g_quit_replied)) return NSTerminateNow;
+    if (g_quit_save_waiting) return NSTerminateLater;   // a second quit while waiting: the first wait answers for both
+    if (dm_switch2_saving()) {
+        g_quit_save_waiting = 1;
+        LOG("front end: quitting waits for a Switch 2 controller's calibration save to end (at most 30 s)");
+        quit_save_wait(CACurrentMediaTime() + 30);
+        return NSTerminateLater;
+    }
+    return quit_begin() ? NSTerminateLater : NSTerminateNow;
+}
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { (void)app; return YES; }   // AppKit asks a delegate this and logs a warning without it; no window is restored
 @end
 
 typedef struct { void (*fn)(void); } guest_arg;
@@ -2703,6 +2748,11 @@ void front_run(void (*guest)(void)) {
         }
         if (getenv("DM_CHEATS_WINDOW") && atoi(getenv("DM_CHEATS_WINDOW")))   // the Cheats panel open from the start (beside the game, not key)
             dispatch_async(dispatch_get_main_queue(), ^{ [g_cheats_menu showPanel:nil]; });
+        // Controller (sw2_panel_mac.h): the Switch 2 stick tester and the controllers connected, between Cheats and Window
+        sw2_panel_setup(win, s2pads_release);
+        [[bar addItemWithTitle:@"Controller" action:nil keyEquivalent:@""] setSubmenu:sw2_panel_menu()];
+        if (getenv("DM_CONTROLLER_WINDOW") && atoi(getenv("DM_CONTROLLER_WINDOW")))   // the Controller panel open from the start (beside the game, not key)
+            dispatch_async(dispatch_get_main_queue(), ^{ sw2_panel_show(); });
         [[bar addItemWithTitle:@"Window" action:nil keyEquivalent:@""] setSubmenu:wm];
         [wm addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"].keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
         NSMenuItem *top_item = [wm addItemWithTitle:@"Keep on Top"
