@@ -1,5 +1,18 @@
 # nxnative
 
+> [!NOTE]
+> **This is the `oot-lean` branch of [UserDerezzed/nxnative](https://github.com/UserDerezzed/nxnative), not upstream.** It is [seedds/nxnative](https://github.com/seedds/nxnative) `main` (at [`2dab1b90`](https://github.com/seedds/nxnative/commit/2dab1b908f20fc37d95a8ca79d6d99e8605c4fec)) plus the few open pull requests it carries that upstream does not have yet. Another pull request joins only for a reason, one at a time: a fix you can see, or a gain measured on a bench route (`dm/games/0400486024DEC000/bench.tsv`). The rest wait for upstream. Pull requests upstream closed are dropped (#1890's 120 fps, the Ocarina of Time cheats #1718, #1949, #1955, #1963, #2226, #2497), with what this branch had built on them.
+>
+> **Ocarina of Time**
+> - the field-quick bench route (title movie skipped, save loaded with A presses)
+>
+> **Cheats** (in the game window's cheat panel)
+> - [#1960](https://github.com/seedds/nxnative/pull/1960) turning a cheat off undoes what it changed
+> - [#2014](https://github.com/seedds/nxnative/pull/2014) cheat sections fold in the panel and become submenus in the menu
+>
+> **Switch 2 controllers**
+> - [#2129](https://github.com/seedds/nxnative/pull/2129) a Controller menu and panel in the game window (⌘⇧P): test a stick's drift, save its calibration in the controller (Pro Controller 2 right stick included), set each stick's dead zone, and see each controller's battery, colours and firmware
+
 Play your own Nintendo Switch and Switch 2 games natively on Apple silicon Macs, iPhone and iPad. One script packs your game into a Mac app or an unsigned IPA that you sideload.
 
 It is not an emulator: the game's own code runs directly on the Apple chip, with Switch graphics rebuilt on Metal. Nothing from any game is in this repository, and the project is not affiliated with Nintendo or any game publisher.
